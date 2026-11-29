@@ -3741,10 +3741,60 @@ static void title_cam(u16 t)
     cam_clamp();
 }
 
+static void title_frame_row(u8 y)
+{
+    u8 x;
+    VDP_CTRL32 = VRAM_W(PLANE_A + ((u16)y << 7));
+    for (x = 0; x < 40; x++) {
+        u16 v = map_title[(u16)y * 40 + x];
+        VDP_DATA = ATTR(1, 1, v);
+    }
+}
+
+/* A short, skippable character reel using the game's own Mega Drive sprites. */
+static void intro(void)
+{
+    static const u8 heroes[5] = { K_SF, K_PUDGE, K_AXE, K_LINA, K_JUGG };
+    static const u16 xpos[5] = { 20, 82, 144, 206, 268 };
+    static const char *const names[5] = { "SF", "PUDGE", "AXE", "LINA", "JUGG" };
+    u8 k;
+    u16 t;
+    for (k = 0; k < 5; k++) {
+        hero_tiles(heroes[k], 0, 16, T_HSLOT + times(32, k));
+        hero_tiles(heroes[k], 32, 16, T_HSLOT + times(32, k) + 16);
+    }
+    panelA(3, 37, 3, 7);
+    textA_c(4, "- THE ANCIENTS CALL -");
+    textA_c(6, "FIVE HEROES. ONE BATTLE.");
+    panelA(2, 38, 14, 18);
+    for (k = 0; k < 5; k++) textA((xpos[k] + 16 - (slen(names[k]) << 2)) >> 3, 15, names[k]);
+    textA_c(17, "PRESS START TO SKIP");
+    afont = T_FONT;
+    nspr = 0; spr_finish();
+    flush();
+    display(1);
+    fade(1);
+    for (t = 0; t < 180; t++) {
+        read_pads();
+        if ((hr[0].pad_new | hr[1].pad_new) & (B_START | B_A)) break;
+        title_cam(t);
+        nspr = 0;
+        for (k = 0; k < 5; k++) {
+            u8 pose = ((t + times(9, k)) & 63) < 16 ? 16 : 0;
+            s16 y = 78 + ((sintab[((t >> 2) + k * 11) & 63] * 3) >> 6);
+            spr(xpos[k], y, 0x0F, ATTR(hero_pal[heroes[k]], 1, T_HSLOT + times(32, k) + pose));
+        }
+        spr_finish();
+        flush();
+    }
+    fade(0);
+    display(0);
+    clear_planeA();
+}
+
 static void title(void)
 {
-    u8 x, y;
-    u16 t = 0;
+    u8 y;
     port_of[0] = 0;
     port_of[1] = 1;
     display(0);
@@ -3754,27 +3804,25 @@ static void title(void)
     pal_upload(0);
     title_cam(0);
     map_load();
-    for (y = 0; y < 4; y++) {
-        VDP_CTRL32 = VRAM_W(PLANE_A + ((u16)(6 + y) << 7) + (((40 - LOGO_W) >> 1) << 1));
-        for (x = 0; x < LOGO_W; x++) {
-            u16 v = map_logo[y * LOGO_W + x];
-            VDP_DATA = v ? ATTR(1, 1, v) : 0;
-        }
-    }
-    textA_c(11, "- 16 BIT MOBA -");
-    textW(7, 25, "A DOTA 2 FAN PROJECT  2026");
+    music_play(0, 10);
+    intro();
+    title_cam(0);
+    map_load();
+    /* The title temporarily owns the pattern area; gameplay art is restored on exit. */
+    pal_set(1, pal_title);
+    pal_upload(0);
+    VDP_CTRL32 = VRAM_W(32);
+    { u16 i; for (i = 0; i < TITLE_TILES * 8; i++) VDP_DATA32 = title_art[i]; }
+    for (y = 0; y < 28; y++) title_frame_row(y);
+    /* Move the window below the visible area: the title fills all 224 lines. */
+    vdp_reg(18, 0x9C);
     nspr = 0; spr_finish();
     flush();
     display(1);
     fade(1);
-    music_play(0, 10);
     for (;;) {
         flush();
         read_pads();
-        title_cam(t);
-        if ((t & 31) == 0) textA_c(14, "PRESS START");
-        if ((t & 31) == 20) clearA(14);
-        t++;
         if ((hr[0].pad_new | hr[1].pad_new) & (B_START | B_A)) {
             rs ^= vcount | 1;
             sfx_play(SFX_START);
@@ -3782,6 +3830,11 @@ static void title(void)
         }
     }
     fade(0);
+    display(0);
+    VDP_CTRL32 = VRAM_W(32);
+    { u16 i; for (i = 0; i < GFX_TILES * 8; i++) VDP_DATA32 = gfx_tiles[i]; }
+    vdp_reg(18, 0x98);            /* restore the bottom HUD window for menus */
+    display(1);
 }
 
 /* hero select: your hero, your side and the enemy hero; returns your slot, or 2 to watch bots */
@@ -3841,8 +3894,13 @@ static void mode_screen(void)
     for (y = 0; y < 24; y++) clearA(y);
     for (y = HUD_Y; y < 28; y++) clearW(y);
     pal_set(1, pal_ui);
-    textA_c(5, "GAME MODE");
+    textA_c(4, "- ANCIENT WARS -");
+    textA_c(6, "CHOOSE YOUR BATTLE");
     panelA(6, 34, 9, 15);
+    textA(6, 9,  "+--------------------------+");
+    textA(6, 15, "+--------------------------+");
+    for (y = 10; y < 15; y++) { textA(6, y, ":"); textA(33, y, ":"); }
+    textA_c(18, "RADIANT  VS  DIRE");
     {
         char b[24] = "RECORD  W ";
         num(save[SV_WINS], 3, b + 10);
@@ -3917,6 +3975,7 @@ static u8 draft(void)
     }
     pal_set(1, pal_ui);
     panelA(1, 39, 12, 23);
+    textA(2, 0, "- - - - -  CHOOSE YOUR HERO  - - - - -");
     textW(2, 25, "D-PAD: HERO   A: PICK   B: BACK");
     cur = *slot[0];
     fade(1);

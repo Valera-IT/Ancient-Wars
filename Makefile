@@ -6,7 +6,7 @@ ROM     = build/ancient_wars.bin
 
 all: $(ROM)
 
-src/gfx.h: tools/gfx.py
+src/gfx.h: tools/gfx.py assets/sf_pudge_versus_md.bmp
 	python3 tools/gfx.py
 
 src/music.h: tools/music.py
