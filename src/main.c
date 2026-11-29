@@ -456,6 +456,8 @@ enum { K_SF, K_PUDGE, K_AXE, K_SNIPER, K_ZEUS, K_LINA, K_CM, K_DROW, K_VIPER, K_
 #define NCAMP 4
 #define NU (NEUT + NCAMP * 3)
 #define NP 28
+#define NP_RESERVED 6    /* hero and tower attacks retain room during creep volleys */
+#define HOOK_MANA 110
 #define NFX 24
 /* building slot inside a team: top T1, top T2, mid T1, mid T2, bot T1, bot T2, Ancient,
    then the barracks of the top, mid and bot lanes */
@@ -478,7 +480,7 @@ typedef struct {
     u16 pad, pad_new;
     u16 earned, hdmg;   /* match stats: gold earned, damage dealt to the enemy hero */
     u8 towers;
-    u8 lvl, souls, heap, rot, items, kills, deaths, bot, six;
+    u8 lvl, souls, heap, rot, items, kills, deaths, bot, six, auto_buy;
     u8 sk[4], pts;      /* learned levels: three basic skills and the ultimate; unspent points */
     u8 call_t, helix_cd;
     u8 hold_k, hold_t;  /* a skill key held down to learn that skill (255 = none), frames held */
@@ -528,7 +530,14 @@ static const s8 slot_dx[4] = { -9, 9, 0, 0 };
 static const s8 slot_dy[4] = { 0, 0, -9, 9 };
 static const u16 raze_dist[3] = { 24, 56, 88 };
 static const u16 item_price[NITEM] = { 500, 450, 1000, 2250, 400 };
-static const u8 bot_buy[NITEM] = { 4, 0, 1, 2, 3 };    /* bots start with a Bracer */
+/* Available items only: Bracer, boots, damage, health and Blink.
+   Initiators favor Blink earlier; ranged carries favor damage. */
+static const u8 buy_order[NHERO][NITEM] = {
+    { 4, 0, 1, 3, 2 }, { 4, 0, 3, 2, 1 }, { 4, 0, 3, 2, 1 },
+    { 4, 0, 1, 2, 3 }, { 4, 0, 2, 3, 1 }, { 4, 0, 2, 3, 1 },
+    { 4, 0, 2, 3, 1 }, { 4, 0, 1, 2, 3 }, { 4, 0, 1, 2, 3 },
+    { 4, 0, 1, 2, 3 }
+};
 
 /* lane waypoints (lane_top/mid/bot in gfx.h) from the Radiant Ancient to the Dire Ancient */
 static const s16 *const lane_pts[3] = { lane_top, lane_mid, lane_bot };
@@ -799,7 +808,7 @@ static const char *const hero_short[NHERO] = { "SF   ", "PUDGE", "AXE  ", "SNIPR
                                                "CM   ", "DROW ", "VIPER", "JUGG " };
 /* base values and per-level growth */
 static const s16 st_hp[NHERO] = { 460, 600, 620, 530, 450, 440, 470, 450, 500, 580 };
-static const s16 st_mp[NHERO] = { 230, 190, 180, 220, 300, 280, 300, 220, 230, 200 };
+static const s16 st_mp[NHERO] = { 230, 280, 180, 220, 300, 280, 300, 220, 230, 200 };
 static const u8 st_dmg[NHERO] = { 30, 44, 42, 37, 28, 32, 28, 30, 34, 40 };
 /* Dota attributes: STR, AGI, INT at level 1 and their gain a level in tenths, the primary one.
    Above level 1 each STR is +20 HP, each INT +12 mana, each AGI +1% attack speed and each
@@ -1262,34 +1271,40 @@ static void kill_unit(u8 t, s8 src)
 /* ------------------------------------------------------------- projectiles */
 static s16 aim_h(u8 t) { return un[t].type >= U_TOWER ? 4 : (un[t].type == U_ROSH ? 16 : 10); }
 
+/* Reserve capacity for hero/tower attacks and spells. Requiem rays share the
+   ordinary pool; a priority shot may replace a creep shot or one such ray. */
+static Proj *proj_slot(u8 src, u8 kind)
+{
+    u8 i, priority = kind != PJ_REQ && (src < NH || un[src].type == U_TOWER);
+    u8 limit = priority ? NP : NP - NP_RESERVED;
+    for (i = 0; i < limit; i++)
+        if (!pj[i].on) return &pj[i];
+    if (priority)
+        for (i = 0; i < NP - NP_RESERVED; i++)
+            if (pj[i].kind == PJ_CREEP || pj[i].kind == PJ_REQ) return &pj[i];
+    return 0;
+}
+
 static Proj *proj_homing(u8 src, u8 tgt, u8 kind, s16 dmg, s16 spd)
 {
-    static Proj spare;      /* all slots busy: the shot is lost */
-    u8 i;
-    for (i = 0; i < NP; i++)
-        if (!pj[i].on) {
-            Proj *p = &pj[i];
-            p->on = 1; p->kind = kind; p->src = src; p->tgt = tgt; p->dmg = dmg; p->vx = spd; p->t = 0;
-            p->st = p->sl = 0;
-            p->ph = 1;
-            p->x = un[src].x;
-            p->y = un[src].y - FX(un[src].type == U_TOWER ? 34 : (un[src].type > U_TOWER ? 6 : 12));   /* towers shoot from the orb */
-            return p;
-        }
-    return &spare;
+    static Proj spare;      /* no eligible slot: callers may safely set effects */
+    Proj *p = proj_slot(src, kind);
+    if (!p) return &spare;
+    p->on = 1; p->kind = kind; p->src = src; p->tgt = tgt; p->dmg = dmg; p->vx = spd; p->t = 0;
+    p->st = p->sl = 0;
+    p->ph = 1;
+    p->x = un[src].x;
+    p->y = un[src].y - FX(un[src].type == U_TOWER ? 34 : (un[src].type > U_TOWER ? 6 : 12));
+    return p;
 }
 
 static void proj_line(u8 src, s16 vx, s16 vy, s16 dmg, u8 kind, u8 life, u8 st, u8 sl)
 {
-    u8 i;
-    for (i = 0; i < NP; i++)
-        if (!pj[i].on) {
-            Proj *p = &pj[i];
-            p->on = 1; p->kind = kind; p->src = src; p->tgt = -1; p->dmg = dmg; p->t = 0;
-            p->life = life; p->st = st; p->sl = sl;
-            p->x = un[src].x; p->y = un[src].y - FX(8); p->vx = vx; p->vy = vy;
-            return;
-        }
+    Proj *p = proj_slot(src, kind);
+    if (!p) return;
+    p->on = 1; p->kind = kind; p->src = src; p->tgt = -1; p->dmg = dmg; p->t = 0;
+    p->life = life; p->st = st; p->sl = sl;
+    p->x = un[src].x; p->y = un[src].y - FX(8); p->vx = vx; p->vy = vy;
 }
 
 static void stun_slow(u8 t, u8 st, u8 sl)
@@ -2157,7 +2172,7 @@ static void cast(u8 i, u8 slot, Cmd *c)
     } else {
         if (slot == 0) {
             s16 vx, vy;
-            if (!H->sk[0] || H->hook_st || H->mana < 110) return;
+            if (!H->sk[0] || H->hook_st || H->mana < HOOK_MANA) return;
             if (c && c->aim) {
                 s16 dx = c->ax - PX(U->x), dy = c->ay - PX(U->y), d = dist(dx, dy);
                 if (d < 1) d = 1;
@@ -2168,7 +2183,7 @@ static void cast(u8 i, u8 slot, Cmd *c)
                 vx = (dvx[U->face] * 80) >> 6;
                 vy = (dvy[U->face] * 80) >> 6;
             }
-            H->mana -= 110;
+            H->mana -= HOOK_MANA;
             H->cd[0] = 780;
             H->hx = U->x;
             H->hy = U->y - FX(10);
@@ -2507,19 +2522,33 @@ static void rosh_plan(u8 team)
     rosh_go[team] = secs < 50 && muls(rd, secs) < (was ? hp : hp - (hp >> 1));
 }
 
-static void bot_shop(u8 i)
+/* Pick the first affordable item in the hero's build. Skip owned items and
+   Blink, which remains available manually. 255 means nothing can be bought. */
+static u8 auto_item(u8 i)
 {
     Hero *H = &hr[i];
     u8 n, k;
     for (n = 0; n < NITEM; n++) {
-        k = bot_buy[n];
-        if (!(H->items & (1 << k))) {           /* in order: save up for the next item */
-            if (H->gold < item_price[k]) return;
-            H->gold -= item_price[k];
-            H->items |= 1 << k;
-            refresh_max(i);
-        }
+        k = buy_order[hk[i]][n];
+        if (!(H->items & (1 << k)) && k != 3 && H->gold >= item_price[k]) return k;
     }
+    return 255;
+}
+
+static void auto_shop(u8 i)
+{
+    static const char *const names[NITEM] = { "AUTO: BOOTS", "AUTO: BLADES", "AUTO: VITALITY", "AUTO: BLINK", "AUTO: BRACER" };
+    Hero *H = &hr[i];
+    u8 k, bought = 0;
+    if (!H->auto_buy) return;
+    while ((k = auto_item(i)) < NITEM) {
+        H->gold -= item_price[k];
+        H->items |= 1 << k;
+        refresh_max(i);
+        bought = 1;
+        if (!H->bot && (i == me || versus)) msg(names[k], 100);
+    }
+    if (bought && !H->bot) sfx_play(SFX_PICKUP);
 }
 
 /* where to fight: defend a tower under attack, else meet (or, when outlevelled, avoid) the
@@ -2673,7 +2702,6 @@ static void bot_cmd(u8 i, Cmd *c)
         if (fd > 200) lane_walk(c, i, l, (i & 1) ? lane_end(l) : 0);     /* the base itself is open ground */
         else if (fd > 24) goto_pt(c, x, y, fountain_x[i & 1], fountain_y[i & 1]);
         else {
-            bot_shop(i);
             if (U->hp * 10 >= U->hpmax * 9 && H->mana * 10 >= H->manamax * 7) { H->ai_st = 0; H->ai_t = 0; }
         }
         if (H->rot) c->cast |= 2;
@@ -2686,7 +2714,7 @@ static void bot_cmd(u8 i, Cmd *c)
             if (H->sk[1] && !H->cd[1] && H->mana >= 50 && ed < 96 && !E->hunger && (rnd() & 3) == 0) c->cast |= 2;
             if (ult_lv(i) && !H->cd[3] && H->mana >= 100 && ed < 30 && E->hp <= cull_limit(i)) c->cast |= 8;
         } else if (hk[i] == K_PUDGE) {
-            if (!H->hook_st && !H->cd[0] && H->mana >= 110 && ed > 36 && ed < 150 && (rnd() & 7) == 0) {
+            if (!H->hook_st && !H->cd[0] && H->mana >= HOOK_MANA && ed > 36 && ed < 150 && (rnd() & 7) == 0) {
                 s16 iv = nh == 2 ? 20 : (nh == 4 ? 40 : 60);  /* evx is over 4, 8 or 12 frames; the hook flies 5 px a frame */
                 s16 ax = ex + divs((s32)evx * ed, iv), ay = ey - 8 + divs((s32)evy * ed, iv);
                 if (dist(ax - x, ay - y) < 156 && hook_clear(i, ax, ay)) {
@@ -2722,6 +2750,39 @@ static void bot_cmd(u8 i, Cmd *c)
         return;
     }
 
+    /* Respond to nearby attacking creeps before shopping, runes, or last hits.
+       A wounded isolated attacker is worth finishing; multiple attackers or an
+       unsafe tower approach call for a short retreat towards our own tower. */
+    {
+        s16 best = 145;
+        u8 attackers = 0, unsafe = 0;
+        t = -1;
+        for (k = FIRST_CREEP; k < ROSH; k++) {
+            Unit *v = &un[k];
+            s16 d;
+            if (!v->on || v->team == U->team || v->tgt != (s8)i) continue;
+            d = udist(i, k);
+            if (d >= 145) continue;
+            attackers++;
+            if (d < best) { best = d; t = k; }
+        }
+        if (t >= 0) {
+            unsafe = !busy && un[et].on && udist(et, (u8)t) < 120;
+            if (attackers == 1 && !unsafe &&
+                (un[(u8)t].hp <= armor_cut((u8)t, atk_dmg(i)) || U->hp * 2 >= U->hpmax)) {
+                c->tgt = t;
+            } else {
+                s16 off, pos = lane_s(l, x, y, &off);
+                s16 back = pos - dir * 100;
+                if (back < 0) back = 0;
+                if (back > lane_end(l)) back = lane_end(l);
+                lane_walk(c, i, l, back);
+                if (H->rot) c->cast |= 2;
+            }
+            return;
+        }
+    }
+
     /* Roshan, when the side is up to it and the enemy hero is not about */
     if (rosh_go[U->team] && (!E->on || ed > 150)) { rosh_cmd(c, i, x, y); return; }
     /* a rune close by */
@@ -2736,24 +2797,6 @@ static void bot_cmd(u8 i, Cmd *c)
     for (k = NEUT; k < NU; k++)
         if (un[k].on && un[k].tgt == (s8)i) { c->tgt = k; return; }
 
-    /* Do not stand taking creep fire while waiting for a last hit. Fight the
-       closest attacker unless doing so would pull us into an unoccupied tower. */
-    {
-        s16 best = 145;
-        t = -1;
-        for (k = FIRST_CREEP; k < ROSH; k++) {
-            Unit *v = &un[k];
-            s16 d;
-            if (!v->on || v->team == U->team || v->tgt != (s8)i) continue;
-            d = udist(i, k);
-            if (d >= best) continue;
-            if (!busy && un[et].on && udist(et, k) < 120) continue;
-            best = d;
-            t = k;
-        }
-        if (t >= 0) { c->tgt = t; return; }
-    }
-
     /* last hits and denies */
     t = cs_target(i, 130, hk[i] == K_SF ? 6 : 2);
     if (t >= 0) { c->tgt = t; return; }
@@ -2764,12 +2807,8 @@ static void bot_cmd(u8 i, Cmd *c)
         c->tgt = e;
         return;
     }
-    /* go shopping (before farming on) when an item is affordable and the enemy hero is far */
-    for (k = 0; k < NITEM; k++)
-        if (!(H->items & (1 << bot_buy[k]))) {
-            if (H->gold >= item_price[bot_buy[k]] && ed > 160) { H->ai_st = 1; return; }
-            break;
-        }
+    /* Return only when there is something useful this bot can afford. */
+    if (H->auto_buy && auto_item(i) < NITEM && ed > 160) { H->ai_st = 1; return; }
     /* a jungle camp close by, when it is safe and the hero can take it: farm it between last hits */
     if (H->lvl >= 3 && U->hp * 5 > U->hpmax * 3 && (!E->on || ed > 200)) {
         t = jungle_target(x, y, 200);
@@ -2834,6 +2873,10 @@ static void hero_update(u8 i)
         if (H->respawn) { DECN(H->respawn, DT); if (!H->respawn) respawn(i); }
         return;
     }
+    /* At the allied fountain, buy at the start and then at most once a second. */
+    if (H->auto_buy && (sec_f == 0 || game_t == DT) &&
+        dist(PX(U->x) - fountain_x[i & 1], PX(U->y) - fountain_y[i & 1]) < 96)
+        auto_shop(i);
     for (k = 0; k < 5; k++) DECN(H->cd[k], DT);
     DECN(U->aggro, DT);
     DECN(U->slow, DT);
@@ -3018,7 +3061,7 @@ static void split_row23(void)
     u8 j = 0, k;
     const char *t;
     if (shop_open || learn_open) {
-        t = shop_open ? " SHOP   A:BUY   START:EXIT" : " LEARN  A:LEARN  POINTS ";
+        t = shop_open ? (hr[me].auto_buy ? " SHOP A:BUY C:AUTO ON" : " SHOP A:BUY C:AUTO OFF") : " LEARN  A:LEARN  POINTS ";
         b[j++] = 'P'; b[j++] = port_of[me] ? '2' : '1';
         while (*t) b[j++] = *t++;
         if (learn_open) {
@@ -3296,8 +3339,9 @@ static void shop_draw(void)
     Hero *H = &hr[me];
     u8 k;
     char b[8];
-    panelA(4, 36, 6, 14);
+    panelA(4, 36, 6, 15);
     textA_c(7, "- SHOP -  A:BUY  START:EXIT");
+    textA(6, 14, H->auto_buy ? "C: AUTO BUY ON " : "C: AUTO BUY OFF");
     for (k = 0; k < NITEM; k++) {
         textA(6, 9 + k, shop_sel == k ? ">" : " ");
         textA(8, 9 + k, names[k]);
@@ -4007,6 +4051,7 @@ static void match_init(u8 mode)
         hr[k].pad = pad;
         hr[k].lvl = 1;
         hr[k].gold = 600;
+        hr[k].auto_buy = 1;
         hr[k].bot = mode < 2 ? mode != k : mode == 2;   /* 2 = watch: all bots, 3 = split: none */
         hr[k].sk[0] = 1;        /* level 1 starts with the first skill learned */
         hr[k].chan_tgt = hr[k].hook_tgt = -1;
@@ -4284,7 +4329,7 @@ static void match(u8 mode)
     draw_world();
     flush();
     display(1);
-    msg("WELCOME TO THE ANCIENT WARS", 150);
+    msg("AUTO BUY AT FOUNTAIN: ON", 150);
     fade(1);
     music_play(1, 7);
 
@@ -4333,7 +4378,8 @@ static void match(u8 mode)
             if (shop_open) {
                 if (H->pad_new & B_UP) shop_sel = shop_sel ? shop_sel - 1 : NITEM - 1;
                 if (H->pad_new & B_DOWN) shop_sel = shop_sel < NITEM - 1 ? shop_sel + 1 : 0;
-                if (H->pad_new & (B_A | B_B | B_C)) {
+                if (H->pad_new & B_C) { H->auto_buy ^= 1; sfx_play(SFX_HIT); }
+                if (H->pad_new & (B_A | B_B)) {
                     u8 bit = 1 << shop_sel;
                     if (!(H->items & bit) && H->gold >= item_price[shop_sel]) {
                         H->gold -= item_price[shop_sel];
